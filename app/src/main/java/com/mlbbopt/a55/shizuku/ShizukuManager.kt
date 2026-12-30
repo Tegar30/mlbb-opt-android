@@ -19,6 +19,7 @@ sealed interface ShizukuState {
     data object PermissionRequired : ShizukuState
     data object Connecting : ShizukuState
     data class Ready(val uid: Int) : ShizukuState
+    data class Error(val message: String) : ShizukuState
 }
 
 class ShizukuManager(private val context: Context) {
@@ -40,6 +41,7 @@ class ShizukuManager(private val context: Context) {
         Shizuku.UserServiceArgs(ComponentName(context, ShellUserService::class.java))
             .daemon(false)
             .processNameSuffix("shell_service")
+            .tag("mlbb_shell_service")
             .debuggable(BuildConfig.DEBUG)
             .version(BuildConfig.VERSION_CODE)
     }
@@ -51,13 +53,14 @@ class ShizukuManager(private val context: Context) {
             isBound = stub != null
             val uid = try {
                 stub?.uid ?: -1
-            } catch (_: Throwable) {
-                -1
+            } catch (t: Throwable) {
+                _state.value = ShizukuState.Error("Gagal membaca UID service: ${t.message}")
+                return
             }
             _state.value = if (stub != null && uid >= 0) {
                 ShizukuState.Ready(uid)
             } else {
-                ShizukuState.NotRunning
+                ShizukuState.Error("Service terhubung tapi UID tidak valid ($uid).")
             }
         }
 
@@ -110,8 +113,9 @@ class ShizukuManager(private val context: Context) {
         }
         val granted = try {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
+        } catch (t: Throwable) {
+            _state.value = ShizukuState.Error("Gagal cek izin Shizuku: ${t.message}")
+            return
         }
         if (!granted) {
             _state.value = ShizukuState.PermissionRequired
@@ -125,19 +129,22 @@ class ShizukuManager(private val context: Context) {
 
     fun requestPermissionOrConnect() {
         if (!Shizuku.pingBinder()) {
-            _state.value = ShizukuState.NotRunning
+            _state.value = ShizukuState.Error(
+                "Shizuku belum aktif / binder belum diterima. Pastikan Shizuku-Next Running lalu coba lagi."
+            )
             return
         }
         val granted = try {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
+        } catch (t: Throwable) {
+            _state.value = ShizukuState.Error("Gagal cek izin Shizuku: ${t.message}")
+            return
         }
         if (!granted) {
             try {
                 Shizuku.requestPermission(REQUEST_CODE)
-            } catch (_: Throwable) {
-                _state.value = ShizukuState.NotRunning
+            } catch (t: Throwable) {
+                _state.value = ShizukuState.Error("Gagal meminta izin Shizuku: ${t.message}")
             }
         } else {
             bindService()
@@ -148,8 +155,8 @@ class ShizukuManager(private val context: Context) {
         _state.value = ShizukuState.Connecting
         try {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
-        } catch (_: Throwable) {
-            _state.value = ShizukuState.NotRunning
+        } catch (t: Throwable) {
+            _state.value = ShizukuState.Error("Gagal bind UserService: ${t.message}")
         }
     }
 

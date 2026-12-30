@@ -124,7 +124,8 @@ class OptimizerEngine(private val shizuku: ShizukuManager) {
     }
 
     suspend fun scanTopRam(limit: Int = 20): Result<List<ProcessRamInfo>> {
-        return shizuku.exec("dumpsys meminfo").map { output ->
+        val cmd = "dumpsys meminfo | sed -n '/Total PSS by process:/,/^$/p' | head -n 45"
+        return shizuku.exec(cmd).map { output ->
             parseMeminfoTop(output, limit)
         }
     }

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
@@ -44,7 +45,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -67,7 +69,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +80,8 @@ import com.mlbbopt.a55.core.OptimizerEngine
 import com.mlbbopt.a55.core.PrefsStore
 import com.mlbbopt.a55.core.ProcessRamInfo
 import com.mlbbopt.a55.core.TelemetrySnapshot
+import com.mlbbopt.a55.core.UpdateInfo
+import com.mlbbopt.a55.core.UpdateManager
 import com.mlbbopt.a55.overlay.FloatingThermalService
 import com.mlbbopt.a55.shizuku.ShizukuManager
 import com.mlbbopt.a55.shizuku.ShizukuState
@@ -181,10 +184,23 @@ private fun MainScreen(
     var ramList by remember { mutableStateOf<List<ProcessRamInfo>>(emptyList()) }
     var telemetry by remember { mutableStateOf(DeviceTelemetry.read(context)) }
 
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<Int?>(null) }
+
     LaunchedEffect(Unit) {
+        UpdateManager.checkForUpdate(BuildConfig.VERSION_NAME).onSuccess { found ->
+            updateInfo = found
+        }
         while (true) {
             telemetry = DeviceTelemetry.read(context)
             delay(2000L)
+        }
+    }
+
+    LaunchedEffect(shizukuState) {
+        if (shizukuState is ShizukuState.Error) {
+            logText = "SHIZUKU ERROR: ${(shizukuState as ShizukuState.Error).message}"
         }
     }
 
@@ -199,8 +215,53 @@ private fun MainScreen(
         ) {
             HeaderBar(
                 shizukuState = shizukuState,
-                onConnectClick = { shizukuManager.requestPermissionOrConnect() }
+                isCheckingUpdate = isCheckingUpdate,
+                onConnectClick = { shizukuManager.requestPermissionOrConnect() },
+                onCheckUpdateClick = {
+                    scope.launch {
+                        isCheckingUpdate = true
+                        UpdateManager.checkForUpdate(BuildConfig.VERSION_NAME).fold(
+                            onSuccess = { found ->
+                                updateInfo = found
+                                logText = if (found != null) {
+                                    "Update tersedia: v${found.latestVersion}"
+                                } else {
+                                    "Sudah menggunakan versi terbaru (v${BuildConfig.VERSION_NAME})."
+                                }
+                            },
+                            onFailure = { err ->
+                                logText = "Gagal cek update: ${err.message}"
+                            }
+                        )
+                        isCheckingUpdate = false
+                    }
+                }
             )
+
+            updateInfo?.let { info ->
+                Spacer(modifier = Modifier.height(8.dp))
+                UpdateBannerCard(
+                    info = info,
+                    progress = downloadProgress,
+                    onDownloadClick = {
+                        scope.launch {
+                            downloadProgress = 0
+                            UpdateManager.downloadApk(context, info.downloadUrl) { pct ->
+                                downloadProgress = pct
+                            }.fold(
+                                onSuccess = { apkFile ->
+                                    downloadProgress = null
+                                    UpdateManager.installApk(context, apkFile)
+                                },
+                                onFailure = { err ->
+                                    downloadProgress = null
+                                    logText = "Gagal download update: ${err.message}"
+                                }
+                            )
+                        }
+                    }
+                )
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
             TelemetryCard(telemetry = telemetry)
@@ -314,13 +375,18 @@ private fun MainScreen(
                     isReady = isReady,
                     isBusy = isBusy,
                     logText = logText,
+                    onConnectShizuku = { shizukuManager.requestPermissionOrConnect() },
                     onScan = {
                         scope.launch {
                             isBusy = true
                             engine.scanTopRam(20).fold(
                                 onSuccess = { list ->
                                     ramList = list
-                                    logText = "Ditemukan ${list.size} proses teratas."
+                                    logText = if (list.isEmpty()) {
+                                        "Tidak ada proses terbaca dari dumpsys meminfo."
+                                    } else {
+                                        "Ditemukan ${list.size} proses teratas."
+                                    }
                                 },
                                 onFailure = { logText = "ERROR: ${it.message}" }
                             )
@@ -364,13 +430,16 @@ private fun MainScreen(
 @Composable
 private fun HeaderBar(
     shizukuState: ShizukuState,
-    onConnectClick: () -> Unit
+    isCheckingUpdate: Boolean,
+    onConnectClick: () -> Unit,
+    onCheckUpdateClick: () -> Unit
 ) {
     val (dotColor, statusText, showAction) = when (shizukuState) {
         is ShizukuState.Ready -> Triple(EmeraldGreen, "Shizuku Aktif (UID ${shizukuState.uid})", false)
         ShizukuState.Connecting -> Triple(AmberWarn, "Menghubungkan...", false)
         ShizukuState.PermissionRequired -> Triple(AmberWarn, "Butuh Izin Shizuku", true)
         ShizukuState.NotRunning -> Triple(CoralRed, "Shizuku Tidak Aktif", true)
+        is ShizukuState.Error -> Triple(CoralRed, "Shizuku Error (tap Hubungkan)", true)
     }
 
     Row(
@@ -378,13 +447,21 @@ private fun HeaderBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
-            Text(
-                text = "MLBB Optimizer",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = TextPrimary
-            )
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "MLBB Optimizer",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "v${BuildConfig.VERSION_NAME}",
+                    fontSize = 11.sp,
+                    color = CyanAccent
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -397,13 +474,89 @@ private fun HeaderBar(
             }
         }
 
-        if (showAction) {
-            Button(
-                onClick = onConnectClick,
-                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+                onClick = onCheckUpdateClick,
+                enabled = !isCheckingUpdate
             ) {
-                Text("Hubungkan", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                if (isCheckingUpdate) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = CyanAccent, strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        Icons.Default.SystemUpdate,
+                        contentDescription = "Cek Update",
+                        tint = CyanAccent
+                    )
+                }
+            }
+
+            if (showAction) {
+                Button(
+                    onClick = onConnectClick,
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text("Hubungkan", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateBannerCard(
+    info: UpdateInfo,
+    progress: Int?,
+    onDownloadClick: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Update Tersedia: v${info.latestVersion}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = CyanAccent
+                    )
+                    Text(
+                        text = info.releaseNotes,
+                        fontSize = 11.sp,
+                        color = TextMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = onDownloadClick,
+                    enabled = progress == null,
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = BgDark),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (progress == null) "Update" else "$progress%",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            if (progress != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { progress / 100f },
+                    color = EmeraldGreen,
+                    trackColor = SurfaceDark,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
     }
@@ -707,11 +860,44 @@ private fun RamMonitorTab(
     isReady: Boolean,
     isBusy: Boolean,
     logText: String,
+    onConnectShizuku: () -> Unit,
     onScan: () -> Unit,
     onStopApp: (String) -> Unit,
     onStopAllUser: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
+        if (!isReady) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SurfaceVariantDark),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Hubungkan Shizuku terlebih dahulu untuk scan & stop aplikasi.",
+                        fontSize = 12.sp,
+                        color = AmberWarn,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = onConnectShizuku,
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = BgDark),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("Hubungkan", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)

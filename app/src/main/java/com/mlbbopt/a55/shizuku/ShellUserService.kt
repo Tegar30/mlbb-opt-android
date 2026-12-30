@@ -1,5 +1,6 @@
 package com.mlbbopt.a55.shizuku
 
+import android.content.Context
 import android.os.Process
 import androidx.annotation.Keep
 import com.mlbbopt.a55.IShellService
@@ -7,7 +8,13 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import kotlin.system.exitProcess
 
-class ShellUserService @Keep constructor() : IShellService.Stub() {
+class ShellUserService : IShellService.Stub {
+
+    @Keep
+    constructor() : super()
+
+    @Keep
+    constructor(@Suppress("UNUSED_PARAMETER") context: Context) : super()
 
     override fun exec(command: String): String {
         return try {
